@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TDrive
+Comment=Encrypted file manager for Telegram
+Comment[ru]=Зашифрованный файловый менеджер для Telegram
+Exec=TDrive
+Icon=TDrive
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=TDrive
