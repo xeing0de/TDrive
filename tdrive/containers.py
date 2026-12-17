@@ -27,7 +27,6 @@ class UploadFile:
     size: int
     mtime_ns: int
     name: str
-    replace_id: str | None = None
 
 
 def groups(files, limit):
@@ -121,7 +120,7 @@ async def read_previews(transport, disk, message_id):
             yield file_id, Aead(entry["key"]).decrypt(sealed, aad=file_id.encode())
 
 
-async def upload_group(transport, disk, batch, prepared, limit, transfer):
+async def upload_group(transport, disk, batch, prepared, limit, transfer, remember):
     packed, records, previews = prepared
     sent = []
     try:
@@ -161,6 +160,10 @@ async def upload_group(transport, disk, batch, prepared, limit, transfer):
                     done += part_size
             check_file(path, entry)
 
+        if previews and remember:
+            # The content is now recoverable even if a preview upload stalls.
+            remember(records)
+            sent.clear()
         if previews:
             transfer.update("Сохранение миниатюр", 0, 0)
         for page in preview_pages(previews, limit):
@@ -177,7 +180,7 @@ async def upload_group(transport, disk, batch, prepared, limit, transfer):
         raise
 
 
-async def upload_groups(transport, disk, files, limit, transfer, entries, checkpoint):
+async def upload_groups(transport, disk, files, limit, transfer, entries, checkpoint, remember=None):
     batches = iter(groups(files, limit))
 
     def schedule(batch):
@@ -205,15 +208,12 @@ async def upload_groups(transport, disk, files, limit, transfer, entries, checkp
             prepared_count = 0
             following = next(batches, None)
             pending = schedule(following) if following else None
-            records = await upload_group(transport, disk, batch, prepared, limit, transfer)
-            # Keep the old entry in every checkpoint until the replacement and
-            # its preview have both been acknowledged.
-            for item in batch:
-                if item.replace_id is not None:
-                    del entries[item.replace_id]
+            records = await upload_group(transport, disk, batch, prepared, limit, transfer, remember)
             entries.update(records)
+            if remember:
+                remember(records)
             transfer.finish_group([entry["size"] for entry in records.values()])
-            if following and transfer.offset - saved >= CHECKPOINT:
+            if checkpoint and following and transfer.offset - saved >= CHECKPOINT:
                 await checkpoint()
                 saved = transfer.offset
             del prepared

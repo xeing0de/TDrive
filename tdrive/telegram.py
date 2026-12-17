@@ -3,12 +3,14 @@ import hashlib
 import re
 import secrets
 from dataclasses import dataclass
-from pathlib import Path
 
 from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import StringSession
+
+from .account import Credentials
 
 from .crypto import FRAME, decode, encode
-from .index import HEAD, MARKER, PART
+from .index import HEAD
 from .transfer import PartsExpired, retry_delay
 
 FORUM_NAME = "[Disk]"
@@ -34,12 +36,18 @@ class Topic:
 
 
 class TelegramStorage:
-    def __init__(self, session: Path, api_id: int, api_hash: str):
-        self.client = TelegramClient(str(session), api_id, api_hash,
+    def __init__(self, credentials):
+        self.client = TelegramClient(StringSession(credentials.session), credentials.api_id, credentials.api_hash,
                                      device_model="TDrive", flood_sleep_threshold=0, raise_last_call_error=True)
+        self.api_id = credentials.api_id
+        self.api_hash = credentials.api_hash
+        self.saved_credentials = None
         self.parallel = 3
         self.phone = ""
         self.code_hash = ""
+
+    def credentials(self):
+        return Credentials(self.api_id, self.api_hash, self.client.session.save())
 
     async def connect(self):
         if not self.client.is_connected():
@@ -326,22 +334,21 @@ class TelegramStorage:
 
         return await request(submit)
 
-    async def latest_index(self, topic):
+    async def index_heads(self, topic, *, before=0):
         await self.ensure_connected()
-        # Read newest first so a just-uploaded index works before Telegram search indexes it.
-        async for message in self.client.iter_messages(topic.peer, reply_to=topic.id):
-            text = message.raw_text or ""
-            if text.startswith(HEAD) and message.document and topic.contains(message):
-                return message
-        return None
+        async for message in self.client.iter_messages(topic.peer, reply_to=topic.id, offset_id=before):
+            if ((message.raw_text or "").startswith(HEAD) and message.document
+                    and topic.contains(message) and message.out and not message.fwd_from):
+                yield message
 
-    async def old_indexes(self, topic, head_id):
-        async for message in self.client.iter_messages(topic.peer, search=MARKER, max_id=head_id):
-            text = message.raw_text or ""
-            if (message.id < head_id and message.document and topic.contains(message)
-                    and re.fullmatch(r"index(?:-[0-9a-f]{24})?\.enc", message.file.name or "")
-                    and (text == PART or text.startswith(HEAD))):
-                yield message.id
+    async def delete_topic(self, topic, salt):
+        if topic.id <= 1 or (await self.topics(topic.peer)).get(topic.id) != (topic, salt):
+            raise ValueError("Тема диска изменилась. Обнови список дисков.")
+        while True:
+            result = await self.client(functions.messages.DeleteTopicHistoryRequest(
+                peer=topic.peer, top_msg_id=topic.id))
+            if not getattr(result, "offset", 0):
+                break
 
     async def delete_messages(self, topic, ids):
         # IDs belong to the whole supergroup. Never delete an unchecked ID.

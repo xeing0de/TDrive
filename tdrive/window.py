@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from dotenv import dotenv_values
-from PySide6.QtCore import QMimeData, QSettings, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QMimeData, QModelIndex, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDrag, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
@@ -19,6 +19,10 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .account import AccountVault, Credentials
+from .browser import Browser
+from .jobs import Jobs
+from .operations import location
 from .conflicts import ConflictDialog
 from .containers import fragmented, read_previews
 from .store import DriveStore
@@ -84,19 +88,30 @@ class FilesView(QListWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
+        self._pressed = None
+        self.exporting = False
+        self._selection_timer = QTimer(self, singleShot=True, interval=65)
+        self._selection_timer.timeout.connect(window.update_buttons)
         self.setSelectionMode(self.SelectionMode.ExtendedSelection)
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.set_default_drag_behavior()
         self.setUniformItemSizes(True)
         self.setVerticalScrollMode(self.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAutoScrollMargin(32)
         self.setMouseTracking(True)
         self.setItemDelegate(FileDelegate(self))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
     def adjust_grid(self):
-        width = max(1, self.viewport().width())
-        cell = QSize(width // max(1, width // 132), 140) if self.viewMode() == self.ViewMode.IconMode else QSize()
+        cell = QSize()
+        if self.viewMode() == self.ViewMode.IconMode:
+            # QListView reserves the vertical scrollbar in icon layout even
+            # while hidden. Leave one pixel for Qt's inclusive right edge.
+            gutter = self.verticalScrollBar().sizeHint().width()
+            width = max(1, self.maximumViewportSize().width() - gutter - 1)
+            self.columns = max(1, width // self.window.zoom)
+            cell = QSize(width // self.columns, self.window.zoom + 8)
         if self.gridSize() != cell:
             self.setGridSize(cell)
 
@@ -110,7 +125,9 @@ class FilesView(QListWidget):
 
     def set_default_drag_behavior(self):
         self.setMovement(QListView.Movement.Static)
-        self.setDragDropMode(self.DragDropMode.DragDrop)
+        # Keep Qt's rubber band. Only an explicit export should start a download.
+        self.setDragDropMode(self.DragDropMode.DropOnly)
+        self.setSelectionRectVisible(True)
         self.setDefaultDropAction(COPY)
 
     def keyPressEvent(self, event):
@@ -120,8 +137,76 @@ class FilesView(QListWidget):
             return
         super().keyPressEvent(event)
 
-    def startDrag(self, actions):
-        self.window.drag_files()
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier and event.angleDelta().y():
+            self.window.layout_choice.setCurrentIndex(0)
+            self.window.set_zoom(self.window.zoom + (16 if event.angleDelta().y() > 0 else -16))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def indexAt(self, pos):
+        index = super().indexAt(pos)
+        if not index.isValid():
+            return index
+        rect = self.visualRect(index)
+        if self.viewMode() == self.ViewMode.IconMode:
+            # Leave a gutter on all four sides of every tile.
+            hit = rect.adjusted(14, 12, -14, -10)
+        else:
+            hit = rect.adjusted(15, 3, -18, -3)
+        return index if hit.contains(pos) else QModelIndex()
+
+    def selection_changed(self):
+        if self.state() == self.State.DragSelectingState:
+            if not self._selection_timer.isActive():
+                self._selection_timer.start()
+        else:
+            self._selection_timer.stop()
+            self.window.update_buttons()
+
+    def cancel_export(self):
+        self._pressed = None
+        self.viewport().unsetCursor()
+
+    def mousePressEvent(self, event):
+        self.cancel_export()
+        self.exporting = False
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
+        # Decide before Qt selects the tile under the mouse. Once a band
+        # starts, crossing other items or the window edge cannot export files.
+        if (event.button() == LEFT and not event.modifiers() and self.window.active()
+                and index.isValid() and self.selectionModel().isSelected(index)):
+            self._pressed = pos
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.exporting and event.buttons() & LEFT:
+            event.accept()
+            return
+        if self._pressed is not None and event.buttons() & LEFT:
+            point = event.position().toPoint()
+            if (point - self._pressed).manhattanLength() >= QApplication.startDragDistance():
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                if not self.window.rect().contains(self.viewport().mapTo(self.window, point)):
+                    self.cancel_export()
+                    self.exporting = True
+                    self.window.drag_files()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self.cancel_export()
+        if self.exporting:
+            self.exporting = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        if self._selection_timer.isActive():
+            self._selection_timer.stop()
+            self.window.update_buttons()
 
     def dragEnterEvent(self, event):
         if self.accepts(event):
@@ -161,7 +246,8 @@ class FilesView(QListWidget):
         event.accept()
 
 
-class DriveWindow(QMainWindow):
+class DriveWindow(Jobs, Browser, QMainWindow):
+    browsed = Signal(object, object)
     finished = Signal(object, object, object)
     progress = Signal(str, object, object)
     thumbnail = Signal(object, str, bytes)
@@ -194,10 +280,13 @@ class DriveWindow(QMainWindow):
         self.setMinimumSize(680, 460)
         self.resize(1110, 690)
         self.finished.connect(self.job_finished)
+        self.browsed.connect(self.browse_done)
         self.progress.connect(self.show_progress)
         self.thumbnail.connect(self.on_thumbnail)
         self.conflicts_found.connect(self.compare_files)
-        self.api_file = self.config / "telegram-api.env"
+        self.vault = AccountVault(config)
+        self.entered_api = None
+        self.vault_password = None
         self.folder_icon = folder_icon()
         self.disk_icon = disk_icon()
         self.document_icons = {}
@@ -257,13 +346,22 @@ class DriveWindow(QMainWindow):
         self.layout_choice.currentIndexChanged.connect(self.change_view)
         options.addWidget(self.layout_choice)
 
+        self.to_tray = QCheckBox("Сворачивать в системный трей")
+        self.notifications = QCheckBox("Уведомления о завершении операций")
+        for check, key in [(self.to_tray, "tray"), (self.notifications, "notify")]:
+            check.setChecked(self.preferences.value(key, True, type=bool))
+            check.toggled.connect(lambda on, k=key: self.preferences.setValue(k, on))
+            options.addWidget(check)
+        self.restore_btn = self.button("Восстановить резервный индекс…", self.restore_index, options)
+        self.recover_btn = self.button("Вернуть незавершённую загрузку", self.recover_upload, options)
+        self.discard_btn = self.button("Отбросить журнал загрузки…", self.discard_upload, options)
         self.account_label = QLabel("", objectName="muted")
         self.account_label.setTextFormat(Qt.TextFormat.PlainText)
         options.addWidget(self.account_label)
         self.compact_btn = self.button("Уплотнить контейнеры диска", self.compact, options)
         self.logout_btn = self.button("Выйти из Telegram", self.logout, options)
         self.button("Готово", self.settings.accept, options, primary=True)
-        self.tool(title_row, "minimize", "Свернуть", self.showMinimized)
+        self.tool(title_row, "minimize", "Свернуть", self.minimize)
         self.maximize_btn = self.tool(title_row, "maximize", "Развернуть", self.toggle_maximized)
         self.tool(title_row, "close", "Закрыть", self.close, kind="close")
         frame.addWidget(title)
@@ -324,6 +422,7 @@ class DriveWindow(QMainWindow):
         self.pages.addWidget(self.login_page)
         self.login_form("connect", "Подключение к Telegram", "")
 
+        self.init_jobs(frame)
         self.build_explorer()
         self.build_footer(frame)
         for key, action in (("Ctrl+U", self.choose_upload), ("Ctrl+S", self.choose_download),
@@ -336,6 +435,9 @@ class DriveWindow(QMainWindow):
                   activated=self.paste_files)
         QShortcut(QKeySequence("Delete"), self.files, context=Qt.ShortcutContext.WidgetShortcut,
                   activated=self.delete)
+        for key, move in (("Ctrl+C", False), ("Ctrl+X", True)):
+            QShortcut(QKeySequence(key), self.files, context=Qt.ShortcutContext.WidgetShortcut,
+                      activated=lambda move=move: self.copy_selection(move))
         self.change_view()
         self.update_buttons()
 
@@ -377,6 +479,8 @@ class DriveWindow(QMainWindow):
         self.home_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.home_btn.setToolTip("Показать все диски")
         self.tree = DiskTree()
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.tree_menu)
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(17)
         self.tree.setIconSize(QSize(20, 20))
@@ -399,9 +503,16 @@ class DriveWindow(QMainWindow):
         self.explorer.addWidget(sidebar)
 
         content = QWidget()
-        right = QVBoxLayout(content)
-        right.setContentsMargins(14, 12, 14, 5)
+        # The file viewport reaches the splitter and the right edge. Padding
+        # on the controls must not consume mouse presses in the file area.
+        area = QVBoxLayout(content)
+        area.setContentsMargins(0, 0, 0, 0)
+        area.setSpacing(0)
+        right = QVBoxLayout()
+        area.addLayout(right)
+        right.setContentsMargins(14, 12, 14, 0)
         right.setSpacing(8)
+        self.init_tabs(right)
         nav = QHBoxLayout()
         nav.setSpacing(1)
         self.back_btn = self.tool(nav, "back", "Назад  ·  Alt+←", lambda: self.travel(-1))
@@ -415,7 +526,7 @@ class DriveWindow(QMainWindow):
         nav.addWidget(self.path, 1)
         self.search = QLineEdit(placeholderText="Поиск в папке", objectName="search")
         self.search.setAccessibleName("Поиск в папке")
-        self.search.setToolTip("Поиск в папке  ·  Ctrl+F")
+        self.search.setToolTip("Поиск · Ctrl+F   /   Расширенный поиск · Ctrl+Shift+F")
         self.search_icon = self.search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
         self.search_icon.triggered.connect(self.search.setFocus)
         self.search.setClearButtonEnabled(True)
@@ -424,6 +535,9 @@ class DriveWindow(QMainWindow):
         self.search_timer.timeout.connect(self.render_files)
         self.search.textChanged.connect(lambda: self.search_timer.start())
         nav.addWidget(self.search)
+        self.everywhere = self.tool(nav, "disk", "Поиск по всему диску · Ctrl+Shift+F", self.search_scope)
+        self.everywhere.setCheckable(True)
+        self.everywhere.toggled.connect(lambda: self.update_icon(self.everywhere))
         right.addLayout(nav)
         tools = QHBoxLayout()
         tools.setSpacing(6)
@@ -452,8 +566,8 @@ class DriveWindow(QMainWindow):
         line = QWidget(objectName="separator")
         line.setFixedHeight(1)
         right.addWidget(line)
-        self.headings = ListHeading()
-        right.addWidget(self.headings)
+        self.headings = ListHeading(self)
+        area.addWidget(self.headings)
         self.files = FilesView(self)
         self.empty = EmptyView(self.files.viewport())
         self.preview_timer = QTimer(self, singleShot=True, interval=100)
@@ -462,11 +576,11 @@ class DriveWindow(QMainWindow):
         self.empty.create.clicked.connect(self.create_disk)
         self.files.itemClicked.connect(self.file_clicked)
         self.files.itemActivated.connect(self.open_item)
-        self.files.itemSelectionChanged.connect(self.update_buttons)
+        self.files.itemSelectionChanged.connect(self.files.selection_changed)
         self.files.customContextMenuRequested.connect(self.context_menu)
-        right.addWidget(self.files, 1)
+        area.addWidget(self.files, 1)
         self.explorer.addWidget(content)
-        self.explorer.setSizes([214, 896])
+        self.explorer.setSizes([self.preferences.value("sidebar", 214, type=int), 896])
         self.explorer.setStretchFactor(0, 0)
         self.explorer.setStretchFactor(1, 1)
         self.explorer.setCollapsible(0, False)
@@ -495,6 +609,8 @@ class DriveWindow(QMainWindow):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         footer.addWidget(self.status, 1)
         self.selection = QLabel(objectName="status")
+        self.panel_btn = self.tool(footer, "list", "Показать операции · Ctrl+J",
+                                   lambda: self.panel.setVisible(self.panel.isHidden()), text="Операции")
         footer.addWidget(self.selection)
         self.percent = QLabel(objectName="fieldLabel")
         footer.addWidget(self.percent)
@@ -534,7 +650,12 @@ class DriveWindow(QMainWindow):
         logged_in = self.user is not None
         self.account_label.setVisible(logged_in)
         self.logout_btn.setVisible(logged_in)
-        self.compact_btn.setVisible(self.active() and any(fragmented(self.disk.entries)))
+        self.restore_btn.setText("Отменить удаление диска…" if self.disk and self.disk.deleting
+                                 else "Восстановить резервный индекс…")
+        self.restore_btn.setVisible(self.active() and not self.busy and bool(self.disk.previous or self.disk.recovered))
+        self.recover_btn.setVisible(self.active() and not self.busy and self.disk.pending and not self.disk.recovered and not self.disk.needs_reload)
+        self.discard_btn.setVisible(not self.recover_btn.isHidden())
+        self.compact_btn.setVisible(self.active() and not self.busy and any(fragmented(self.disk.entries)))
         self.settings.exec()
 
     def compact(self):
@@ -564,6 +685,7 @@ class DriveWindow(QMainWindow):
         accent = accent_color(self.theme.currentIndex() == 0)
         self.mark.setPixmap(symbol("brand", accent, 24))
         self.setWindowIcon(QIcon(symbol("brand", accent, 64)))
+        self.tray.setIcon(self.windowIcon())
         for button in self.findChildren(QPushButton):
             if button.property("symbol"):
                 self.update_icon(button)
@@ -592,12 +714,6 @@ class DriveWindow(QMainWindow):
         self.pause_button.setAccessibleName(name)
         self.update_icon(self.pause_button)
 
-    def request_stop(self):
-        self.stop_transfer.set()
-        self.stop_button.setEnabled(False)
-        self.pause_button.setEnabled(False)
-        self.status.setText("Останавливаем передачу…")
-
     def show_progress(self, title, current, total):
         if not self.busy:
             return
@@ -605,7 +721,10 @@ class DriveWindow(QMainWindow):
         downloading = title.startswith(("Скачано", "Подготовка скачивания"))
         self.pause_shortcut.setEnabled(uploading or downloading)
         self.pause_button.setVisible(uploading or downloading)
-        self.stop_button.setVisible(uploading or downloading or title.startswith("Подсчёт файлов"))
+        self.stop_button.show()
+        if self.current_job and self.tasks.count():
+            self.tasks.item(0).setText(f"▶   {self.current_job.label}   ·   {title}")
+            self.tasks.item(0).setToolTip(title)
         waiting = "повтор через" in title or "Приостановлено" in title
         icon = "pause" if waiting else "upload" if uploading else "download" if downloading else "refresh"
         self.set_status_icon(icon)
@@ -639,7 +758,7 @@ class DriveWindow(QMainWindow):
         self.busy = True
         self.update_buttons()
         self.show_progress(label, 0, 0)
-        future = self.loop.submit(operation)
+        future = self.loop.submit(self.controlled(operation))
 
         def done(result):
             try:
@@ -655,8 +774,10 @@ class DriveWindow(QMainWindow):
         # Throttle progress signals during transfers without hiding stage changes.
         now = time.monotonic()
         previous, last = getattr(self, "_last_progress", ("", 0))
-        if label != previous or now - last > 0.08 or done == total:
-            self._last_progress = label, now
+        # Speed and file counters change on almost every frame.
+        stage = label.partition(" · ")[0]
+        if stage != previous or now - last > 0.08 or done == total:
+            self._last_progress = stage, now
             self.progress.emit(label, done, total)
 
     def job_finished(self, callback, value, error):
@@ -672,13 +793,19 @@ class DriveWindow(QMainWindow):
         self.set_status_style("status")
         self.bar.hide()
         self.update_buttons()
+        if self.quitting:
+            QTimer.singleShot(0, self.close)
+            return
+        if self.current_job:
+            self.finish_job(callback, value, error)
+            return
         if error is None:
             self.status.setText("Готово")
             callback(value)
             if self.disk and self.disk.cleanup_failed:
-                self.status.setText("Индекс сохранён. Очистка старых версий повторится при следующей записи.")
+                self.status.setText("Индекс сохранён. Часть старых вложений осталась в Telegram.")
         elif isinstance(error, TransferStopped):
-            self.status.setText("Скачивание остановлено")
+            self.status.setText("Операция остановлена")
             self.schedule_previews()
         else:
             text = str(error) or type(error).__name__
@@ -689,6 +816,8 @@ class DriveWindow(QMainWindow):
             QMessageBox.warning(self, "TDrive", text)
             if not self.login_field.isHidden() and self.pages.currentWidget() is self.login_page:
                 self.login_field.setFocus()
+
+        QTimer.singleShot(0, self.start_next)
 
     def login_form(self, mode, title, hint, placeholder=""):
         self.login_step = mode
@@ -703,14 +832,14 @@ class DriveWindow(QMainWindow):
             self.api_hash.clear()
         self.login_field.clear()
         self.login_field.setPlaceholderText(placeholder)
-        self.login_field.setEchoMode(QLineEdit.EchoMode.Password if mode in {"password", "new", "unlock"}
+        self.login_field.setEchoMode(QLineEdit.EchoMode.Password if mode in {"password", "new", "unlock", "vault"}
                                      else QLineEdit.EchoMode.Normal)
         self.login_field.setVisible(mode not in {"api", "connect", "inspect"})
         self.confirm_field.clear()
         self.confirm_field.setVisible(mode == "new")
         self.login_button.setText("Повторить" if mode in {"connect", "inspect"} else "Продолжить")
         if mode == "api":
-            self.login_button.setText("Сохранить и подключиться")
+            self.login_button.setText("Подключиться")
             self.api_id.setFocus()
         self.account_button.setText("Изменить номер")
         self.account_button.setVisible(mode in {"code", "password"})
@@ -718,11 +847,13 @@ class DriveWindow(QMainWindow):
             self.login_field.setFocus()
 
     def credentials(self):
+        if self.entered_api:
+            return self.entered_api
         values = {
             **dotenv_values(Path.cwd() / ".env"),
             **dotenv_values(self.config / ".env"),
             **os.environ,
-            **dotenv_values(self.api_file),
+            **dotenv_values(self.vault.legacy_api),
         }
         return tuple((values.get(key) or "").strip() for key in ("API_ID", "API_HASH"))
 
@@ -752,48 +883,78 @@ class DriveWindow(QMainWindow):
             self.api_error.setText(error)
             self.api_error.show()
             return
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.config, delete=False) as output:
-                temporary = Path(output.name)
-                output.write(f"API_ID={api_id}\nAPI_HASH={api_hash}\n")
-            temporary.replace(self.api_file)
-        except OSError:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            self.api_error.setText("Не удалось сохранить ключи. Проверь права на запись.")
-            self.api_error.show()
-            return
+        self.entered_api = api_id, api_hash
         self.login_form("connect", "Подключение к Telegram", "")
         self.connect_account()
 
     def connect_account(self):
+        if self.vault.path.exists() and self.vault_password is None:
+            self.login_form("vault", "Открой TDrive",
+                            "Мастер-пароль защищает сессию Telegram и подключение к дискам.",
+                            "Мастер-пароль")
+            return
         raw_id, api_hash = self.credentials()
         if self.credential_error(raw_id, api_hash):
             self.edit_credentials()
             return
         api_id = int(raw_id)
         previous = self.storage
-        self.storage = self.store = None
 
         async def initialize():
             if previous is not None:
                 await previous.client.disconnect()
-            storage = TelegramStorage(self.config / "telegram.session", api_id, api_hash)
-            try:
-                user = await storage.connect()
-            except Exception:
-                await storage.client.disconnect()
-                raise
-            return storage, user
-
-        def initialized(result):
-            self.storage, user = result
-            self.store = DriveStore(self.storage)
-            self.connected(user)
+            token = "" if self.vault.path.exists() else self.vault.legacy_token()
+            return await self.connect_storage(Credentials(api_id, api_hash, token))
 
         self.login_hint.clear()
-        self.run(initialize(), initialized)
+        self.run(initialize(), self.initialized)
+
+    async def connect_storage(self, credentials):
+        storage = TelegramStorage(credentials)
+        try:
+            user = await storage.connect()
+        except BaseException:
+            await storage.client.disconnect()
+            raise
+        return storage, user
+
+    def initialized(self, result):
+        self.storage, user = result
+        self.store = DriveStore(self.storage)
+        self.connected(user)
+
+    def open_account(self, password):
+        async def open_saved():
+            profile = await asyncio.to_thread(self.vault.open, password)
+            return await self.connect_storage(profile)
+
+        def ready(result):
+            self.storage, _ = result
+            profile = self.storage.credentials()
+            self.entered_api = str(profile.api_id), profile.api_hash
+            self.vault_password = password
+            self.initialized(result)
+
+        self.run(open_saved(), ready, label="Открытие учётных данных")
+
+    def unlock_account(self, password):
+        async def unlock_and_save():
+            problems = await self.store.unlock(password, self.report)
+            await asyncio.to_thread(self.save_account, password)
+            return problems
+
+        def ready(problems):
+            self.vault_password = None
+            self.entered_api = None
+            self.unlocked(problems)
+
+        self.run(unlock_and_save(), ready, label="Открытие дисков")
+
+    def save_account(self, password):
+        credentials = self.storage.credentials()
+        self.vault.save(credentials, password)
+        self.storage.saved_credentials = credentials
+        self.vault.delete_legacy()
 
     def connected(self, user):
         self.user = user
@@ -804,11 +965,16 @@ class DriveWindow(QMainWindow):
             self.inspect_account()
 
     def inspect_account(self):
+        self.store.journal_dir = self.config / "pending" / str(self.user.id)
         self.run(self.store.inspect_account(self.user.id, self.report), self.account_ready,
                  label="Поиск дисков в Telegram")
 
     def account_ready(self, is_new):
-        if is_new:
+        if self.vault_password and not is_new:
+            self.login_form("unlock", "Открой диски", "Введи мастер-пароль TDrive для этого аккаунта Telegram.",
+                            "Мастер-пароль")
+            self.unlock_account(self.vault_password)
+        elif is_new:
             self.login_form("new", "Создай мастер-пароль", "Один пароль для всех устройств. Проверочная запись хранится в General группы [Disk].",
                             "Мастер-пароль")
         else:
@@ -821,6 +987,9 @@ class DriveWindow(QMainWindow):
         mode = self.login_step
         if mode == "api":
             self.save_credentials()
+        elif mode == "vault" and value:
+            self.login_field.clear()
+            self.open_account(value)
         elif mode == "connect":
             self.connect_account()
         elif mode == "inspect":
@@ -839,7 +1008,7 @@ class DriveWindow(QMainWindow):
                 return
             self.login_field.clear()
             self.confirm_field.clear()
-            self.run(self.store.unlock(value, self.report), self.unlocked, label="Открытие дисков")
+            self.unlock_account(value)
 
     def code_accepted(self, user):
         if user is None:
@@ -860,8 +1029,9 @@ class DriveWindow(QMainWindow):
             self.status.setText(f"Пропущено дисков: {locked + missing} · проверь пароль и индексы в темах")
 
     def logout(self):
-        if self.busy or self.storage is None:
+        if self.busy or self.queue or self.storage is None:
             return
+        self.stop_browsing()
         if self.user and QMessageBox.question(self, "Выход из Telegram", "Выйти из аккаунта в TDrive?") != QMessageBox.StandardButton.Yes:
             return
         self.stop_previews()
@@ -869,18 +1039,31 @@ class DriveWindow(QMainWindow):
         self.settings.accept()
 
         async def logout_account():
-            if self.user is not None:
+            signed_in = self.user is not None
+            if signed_in:
                 if not await self.storage.logout():
                     raise OSError("Telegram не завершил сессию. Попробуй снова.")
+                self.vault.clear()
             else:
                 await self.storage.client.disconnect()
-                self.storage.client.session.delete()
             self.store.lock()
+            return signed_in
 
-        self.run(logout_account(), self.logged_out, label="Завершение сессии")
+        def done(signed_in):
+            if signed_in:
+                self.vault_password = None
+                self.entered_api = None
+            self.logged_out(None)
+
+        self.run(logout_account(), done, label="Завершение сессии")
 
     def logged_out(self, _):
         self.storage = self.store = self.disk = self.folder = self.user = None
+        self.reset_tabs()
+        self.stop_browsing()
+        self.clear_log()
+        self.panel.hide()
+        self.tray.hide()
         self.history.clear()
         self.position = -1
         self.thumbnails.clear()
@@ -902,24 +1085,31 @@ class DriveWindow(QMainWindow):
         self.connect_account()
 
     def update_buttons(self):
-        ready = not self.busy and self.disk is not None
+        ready = self.can_browse() and self.disk is not None
         explorer = self.pages.currentWidget() is self.explorer
         self.login_button.setEnabled(not self.busy)
         self.edit_api.setEnabled(not self.busy)
         self.api_form.setEnabled(not self.busy)
         self.account_button.setEnabled(not self.busy)
-        self.home_btn.setEnabled(explorer and not self.busy)
+        self.home_btn.setEnabled(explorer and self.can_browse())
+        self.panel_btn.setVisible(explorer)
+        self.tabs.setEnabled(self.can_browse())
+        self.everywhere.setVisible(explorer)
+        self.everywhere.setEnabled(ready or (not self.disk and not self.busy and bool(self.store and self.store.disks)))
+        self.everywhere.setToolTip(("Поиск по всему диску" if self.disk else "Поиск по всем дискам") + " · Ctrl+Shift+F")
         self.empty.create.setEnabled(explorer and not self.busy)
         self.logout_btn.setEnabled(not self.busy)
         self.previews.setEnabled(not self.busy)
         self.layout_choice.setEnabled(not self.busy)
-        self.tree.setEnabled(not self.busy)
+        self.tree.setEnabled(self.can_browse())
         self.mkdir_btn.setEnabled(ready)
         self.upload_btn.setEnabled(ready)
         self.upload_more.setEnabled(ready)
         self.sort_btn.setEnabled(ready)
-        browsing = explorer and not self.busy
-        self.search.setPlaceholderText("Поиск в папке" if self.disk else "Поиск диска")
+        browsing = explorer and self.can_browse()
+        scope = "Поиск по диску" if self.everywhere.isChecked() else "Поиск в папке"
+        self.search.setPlaceholderText(scope if self.disk else "Поиск диска")
+        self.search.setAccessibleName(self.search.placeholderText())
         self.search.setEnabled(browsing and bool(self.disk or (self.store and self.store.disks)))
         self.grid_btn.setEnabled(browsing)
         self.list_btn.setEnabled(browsing)
@@ -934,8 +1124,8 @@ class DriveWindow(QMainWindow):
             self.selection.setText(object_count(self.files.count()))
         elif browsing:
             self.selection.setText(f"Дисков  ·  {len(self.visible_items)}")
-        self.download_btn.setEnabled(ready and bool(self.selected_files()))
-        self.refresh_btn.setEnabled(ready)
+        self.download_btn.setEnabled(ready and bool(selected))
+        self.refresh_btn.setEnabled(explorer and not self.busy)
         self.up_btn.setEnabled(ready)
         self.back_btn.setEnabled(browsing and self.position > 0)
         self.forward_btn.setEnabled(browsing and self.position < len(self.history) - 1)
@@ -991,8 +1181,9 @@ class DriveWindow(QMainWindow):
         self.navigate(disk_id, parent)
 
     def navigate(self, disk_id, parent, *, history_position=None, reload=False):
-        if self.busy:
+        if not self.can_browse():
             return
+        self.stop_browsing()
 
         def opened(disk):
             rebuild = disk is None or self.disk is not disk or reload
@@ -1013,24 +1204,32 @@ class DriveWindow(QMainWindow):
             else:
                 self.select_folder()
             self.render_files()
+            self.recovery_notice()
 
         if disk_id is None:
+            self.everywhere.setChecked(False)
             self.thumbnails.clear()
             opened(None)
         elif self.disk is None or self.disk.id != disk_id or reload:
             self.thumbnails.clear()
-            self.run(self.store.open_disk(disk_id, self.report, reload=reload), opened, label="Открытие диска")
+            cached = self.store.disks[disk_id]
+            if "entries" in cached.index and not reload and (self.current_job or not cached.needs_reload):
+                opened(cached)
+            elif self.current_job:
+                self.background_open(disk_id, opened)
+            else:
+                self.run(self.store.open_disk(disk_id, self.report, reload=reload), opened, label="Открытие диска")
         else:
             opened(self.disk)
 
     def travel(self, direction):
         new = self.position + direction
-        if not self.busy and 0 <= new < len(self.history):
+        if self.can_browse() and 0 <= new < len(self.history):
             disk_id, parent = self.history[new]
             self.navigate(disk_id, parent, history_position=new)
 
     def go_up(self):
-        if not self.busy and self.disk:
+        if self.can_browse() and self.disk:
             if self.folder is None:
                 self.navigate(None, None)
             else:
@@ -1039,10 +1238,17 @@ class DriveWindow(QMainWindow):
     def refresh(self):
         if self.disk and not self.busy:
             self.navigate(self.disk.id, self.folder, reload=True)
+        elif not self.busy and self.pages.currentWidget() is self.explorer:
+            self.stop_browsing()
+            self.run(self.store.refresh_disks(self.report), self.refreshed, label="Обновление дисков")
+
+    def refreshed(self, result):
+        self.reset_tabs()
+        self.unlocked(result)
 
     def sort_menu(self):
         menu = QMenu(self)
-        for field, label in (("name", "По имени"), ("size", "По размеру"), ("mtime_ns", "По дате изменения")):
+        for field, label in (("name", "По имени"), ("size", "По размеру"), ("mime", "По типу"), ("mtime_ns", "По дате изменения")):
             action = menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(self.sort_field == field)
@@ -1078,6 +1284,7 @@ class DriveWindow(QMainWindow):
 
     def render_files(self, *_):
         self.search_timer.stop()
+        self.files.cancel_export()
         self.stop_previews()
         selection = set(self.selected_ids())
         self.visible_items.clear()
@@ -1104,18 +1311,21 @@ class DriveWindow(QMainWindow):
                 cursor = entry["parent"]
             self.path.set_path([(HOME, "Диски"), (None, self.disk.index["name"]), *reversed(chain)])
             rows = [(key, value) for key, value in self.disk.entries.items()
-                    if value["parent"] == self.folder and term in value["name"].casefold()]
+                    if (value["parent"] == self.folder or (term and self.everywhere.isChecked()))
+                    and term in value["name"].casefold()]
 
         def order(row):
             entry = row[1]
             name = natural_name(entry["name"])
-            return name if self.sort_field == "name" else (entry.get(self.sort_field, 0), name)
+            return name if self.sort_field == "name" else (entry.get(self.sort_field, "" if self.sort_field == "mime" else 0), name)
 
         if self.disk:
             rows.sort(key=order, reverse=self.descending)
             rows.sort(key=lambda row: row[1]["kind"] != "folder")
         else:
             rows.sort(key=lambda row: natural_name(row[1]["name"]))
+        self.headings.set_sort(self.sort_field, self.descending)
+        self.update_tab()
         self.headings.setVisible(bool(self.disk and rows) and self.layout_choice.currentIndex() == 1)
         self.empty.hide()
         for entry_id, entry in rows:
@@ -1128,7 +1338,10 @@ class DriveWindow(QMainWindow):
             item = QListWidgetItem(entry["name"])
             item.setData(ROLE, entry_id)
             item.setData(ROLE + 1, size)
-            item.setToolTip(f"{entry['name']}\n{size}" if size else entry["name"])
+            info = entry["name"]
+            if self.disk and term and self.everywhere.isChecked():
+                info = location(self.disk, entry["parent"]) + " / " + info
+            item.setToolTip(f"{info}\n{size}")
             item.setIcon(self.thumbnails.get(entry_id) or self.entry_icon(entry))
             self.files.addItem(item)
             self.visible_items[entry_id] = item
@@ -1173,11 +1386,11 @@ class DriveWindow(QMainWindow):
             self.preview_job = None
 
     def schedule_previews(self, *_):
-        if self.previews.isChecked() and self.disk and not self.busy:
+        if self.previews.isChecked() and self.disk and self.can_browse():
             self.preview_timer.start()
 
     def load_previews(self):
-        if not self.disk or self.busy or not self.previews.isChecked():
+        if not self.disk or not self.can_browse() or not self.previews.isChecked():
             return
         disk = self.disk
         viewport = self.files.viewport().rect()
@@ -1187,14 +1400,14 @@ class DriveWindow(QMainWindow):
         # Uniform cells and pixel scrolling let us skip every offscreen row.
         grid = self.files.viewMode() == QListView.ViewMode.IconMode
         height = self.files.gridSize().height() if grid else 48
-        columns = max(1, viewport.width() // self.files.gridSize().width()) if grid else 1
+        columns = self.files.columns if grid else 1
         row = self.files.verticalScrollBar().value() // height
         first = max(0, row - 1) * columns
         last = (row + target.height() // height + 2) * columns
         for i in range(first, min(last, self.files.count())):
             item = self.files.item(i)
             file_id = item.data(ROLE)
-            page = disk.entries[file_id].get("preview")
+            page = disk.entries.get(file_id, {}).get("preview")
             if not page or file_id in self.thumbnails:
                 continue
             rect = self.files.visualItemRect(item)
@@ -1229,25 +1442,21 @@ class DriveWindow(QMainWindow):
                 expired = next(iter(self.thumbnails))
                 del self.thumbnails[expired]
                 previous = self.visible_items.get(expired)
-                if previous is not None:
+                if previous is not None and expired in self.disk.entries:
                     previous.setIcon(self.entry_icon(self.disk.entries[expired]))
             item = self.visible_items.get(entry_id)
             if item is not None:
                 item.setIcon(icon)
 
     def active(self):
-        return self.disk is not None and not self.busy and self.pages.currentWidget() is self.explorer
+        return self.disk is not None and self.can_browse() and self.pages.currentWidget() is self.explorer
 
     def selected_ids(self):
         return [item.data(ROLE) for item in self.files.selectedItems()]
 
-    def selected_files(self):
-        if self.disk is None:
-            return []
-        return [entry_id for entry_id in self.selected_ids()
-                if self.disk.entries.get(entry_id, {}).get("kind") == "file"]
-
     def after_edit(self, _):
+        if self.disk and self.folder not in self.disk.entries:
+            self.folder = None
         self.render_tree()
         self.render_files()
 
@@ -1264,70 +1473,65 @@ class DriveWindow(QMainWindow):
             return
         name, ok = QInputDialog.getText(self, "Новая папка", "Имя папки")
         if ok and name.strip():
-            self.run(self.store.mkdir(self.disk, self.folder, name.strip(), self.report),
-                     self.after_edit, label="Создание папки")
+            self.enqueue(self.store.mkdir(self.disk, self.folder, name.strip(), self.report),
+                         label="Создание папки")
 
     def rename(self):
         selected = self.selected_ids()
+        if not self.disk and len(selected) == 1:
+            self.disk_action(selected[0], False)
+            return
         if not self.active() or len(selected) != 1:
             return
         entry_id = selected[0]
         entry = self.disk.entries[entry_id]
         name, ok = QInputDialog.getText(self, "Переименование", "Новое имя", text=entry["name"])
         if ok and name.strip() and name.strip() != entry["name"]:
-            self.run(self.store.move(self.disk, entry_id, entry["parent"], name.strip(), self.report),
-                     self.after_edit, label="Переименование")
-
-    def move_selected(self):
-        selected = self.selected_ids()
-        if not self.active() or len(selected) != 1:
-            return
-        entry_id = selected[0]
-        entry = self.disk.entries[entry_id]
-        options = {"/": None}
-        for candidate, folder in self.disk.entries.items():
-            if folder["kind"] != "folder" or candidate == entry_id:
-                continue
-            parts = [folder["name"]]
-            ancestor = folder["parent"]
-            while ancestor is not None and ancestor != entry_id:
-                item = self.disk.entries[ancestor]
-                parts.append(item["name"])
-                ancestor = item["parent"]
-            if ancestor is None:
-                options["/" + "/".join(reversed(parts))] = candidate
-        path, ok = QInputDialog.getItem(self, "Перемещение", "Папка назначения", list(options), editable=False)
-        if ok and options[path] != entry["parent"]:
-            self.run(self.store.move(self.disk, entry_id, options[path], entry["name"], self.report),
-                     self.after_edit, label="Перемещение")
+            self.enqueue(self.store.move(self.disk, entry_id, entry["parent"], name.strip(), self.report),
+                         label="Переименование")
 
     def delete(self):
         selected = self.selected_ids()
+        if not self.disk and len(selected) == 1:
+            self.disk_action(selected[0], True)
+            return
         if not self.active() or not selected:
             return
+        version = self.disk.index_ids.copy()
         answer = QMessageBox.question(
             self, "Удаление", f"Удалить выбранные объекты ({len(selected)}) вместе с содержимым папок?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self.run(self.store.delete(self.disk, selected, self.report), self.after_edit, label="Удаление")
+            self.enqueue(self.store.delete(self.disk, selected, self.report, expected=version), label="Удаление")
 
     def menu_action(self, menu, icon, title, action):
         image = symbol(icon, "#e0e1e8" if not self.theme.currentIndex() else "#44444e")
         menu.addAction(QIcon(image), title, action)
 
     def context_menu(self, position):
+        if not self.disk:
+            item = self.files.itemAt(position)
+            if item and item.data(ROLE) != CREATE_DISK:
+                self.disk_menu(item.data(ROLE), self.files.viewport().mapToGlobal(position))
+            return
         if not self.active():
             return
         menu = QMenu(self)
         if self.files.itemAt(position) is None:
             self.files.clearSelection()
-        if self.selected_files():
+        if self.selected_ids():
             self.menu_action(menu, "download", "Скачать\tCtrl+S", self.choose_download)
         if len(self.selected_ids()) == 1:
             self.menu_action(menu, "rename", "Переименовать\tF2", self.rename)
-            self.menu_action(menu, "move", "Переместить…", self.move_selected)
+            if self.search.text() and self.everywhere.isChecked():
+                key = self.selected_ids()[0]
+                menu.addAction("Открыть расположение", lambda: self.locate(key))
         if self.selected_ids():
+            menu.addAction("Копировать\tCtrl+C", lambda: self.copy_selection(False))
+            menu.addAction("Вырезать\tCtrl+X", lambda: self.copy_selection(True))
+            self.menu_action(menu, "move", "Переместить…", self.move_selected)
+            menu.addAction("Свойства\tAlt+Enter", self.properties)
             self.menu_action(menu, "delete", "Удалить\tDel", self.delete)
             menu.addSeparator()
         self.menu_action(menu, "folder", "Новая папка\tCtrl+Shift+N", self.mkdir)
@@ -1348,10 +1552,12 @@ class DriveWindow(QMainWindow):
     def paste_files(self):
         if not self.active():
             return
-        if self.search.hasFocus():
+        mime = QApplication.clipboard().mimeData()
+        if self.search.hasFocus() and mime and mime.hasText() and not mime.hasUrls():
             self.search.paste()
             return
-        mime = QApplication.clipboard().mimeData()
+        if self.paste_selection(mime):
+            return
         paths, skipped = dropped_files(mime) if mime is not None else ([], 0)
         if not paths:
             self.status.setText("Скопируй файлы или папки в системном проводнике.")
@@ -1370,20 +1576,27 @@ class DriveWindow(QMainWindow):
             names, _ = QFileDialog.getOpenFileNames(self, "Загрузить файлы", options=QFileDialog.Option.DontUseNativeDialog)
             self.upload([Path(name) for name in names], self.folder)
 
-    async def resolve_conflicts(self, conflicts):
+    async def resolve_conflicts(self, conflicts, disk):
         answer = Future()
-        self.conflicts_found.emit(conflicts, answer)
+        self.conflicts_found.emit((conflicts, disk), answer)
         return await asyncio.wrap_future(answer)
 
-    def compare_files(self, conflicts, answer):
+    def compare_files(self, pair, answer):
+        if answer.done():
+            return
+        if self.isHidden():
+            self.restore_window()
+        conflicts, disk = pair
         try:
-            dialog = ConflictDialog(self, conflicts)
+            dialog = ConflictDialog(self, conflicts, disk)
             choices = dialog.choices if dialog.exec() == QDialog.DialogCode.Accepted else None
             dialog.deleteLater()
         except Exception as error:
-            answer.set_exception(error)
+            if not answer.done():
+                answer.set_exception(error)
         else:
-            answer.set_result(choices)
+            if not answer.done():
+                answer.set_result(choices)
 
     def upload(self, paths, parent, *, skipped_links=0):
         if not self.active() or not paths:
@@ -1393,12 +1606,11 @@ class DriveWindow(QMainWindow):
         def uploaded(result):
             if skipped_links:
                 result += f" · Пропущено ссылок: {skipped_links}"
-            self.after_edit(None)
             self.status.setText(result)
 
-        self.run(self.store.upload_many(disk, parent, paths, self.report, self.stop_transfer, self.paused,
-                                        resolve=self.resolve_conflicts), uploaded,
-                 label="Подготовка загрузки")
+        operation = self.store.upload_many(disk, parent, paths, self.report, self.stop_transfer, self.paused,
+                                           resolve=lambda c: self.resolve_conflicts(c, disk))
+        self.enqueue(operation, uploaded, label=f"Загрузка → {location(disk, parent)}")
 
     def file_clicked(self, item):
         if self.disk is None and item.data(ROLE) == CREATE_DISK:
@@ -1407,7 +1619,7 @@ class DriveWindow(QMainWindow):
     def open_item(self, item):
         if item.data(ROLE) == CREATE_DISK:
             return
-        if self.disk is None and not self.busy:
+        if self.disk is None and self.can_browse():
             self.navigate(item.data(ROLE), None)
             return
         if not self.active():
@@ -1419,7 +1631,7 @@ class DriveWindow(QMainWindow):
             self.choose_download()
 
     def choose_download(self):
-        files = self.selected_files()
+        files = self.selected_ids()
         if not self.active() or not files:
             return
         directory = QFileDialog.getExistingDirectory(self, "Куда скачать файлы", options=QFileDialog.Option.DontUseNativeDialog | QFileDialog.Option.ShowDirsOnly)
@@ -1428,18 +1640,17 @@ class DriveWindow(QMainWindow):
         disk = self.disk
 
         def downloaded(_):
-            self.status.setText(f"Скачано файлов: {len(files)}")
-            self.render_files()
+            self.status.setText(f"Скачано объектов: {len(files)}")
 
-        self.run(self.store.download_many(disk, files, Path(directory), self.report, self.paused, self.stop_transfer),
-                 downloaded, label="Подготовка скачивания")
+        self.enqueue(self.store.download_many(disk, files, Path(directory), self.report, self.paused, self.stop_transfer),
+                 downloaded, label=f"Скачивание · {len(files)} → {directory}")
 
     def drag_files(self):
         ids = self.selected_ids()
-        if not self.active() or not ids or len(self.selected_files()) != len(ids):
+        if not self.active() or not ids:
             return
         disk = self.disk
-        signature = (disk.id, tuple(sorted((entry_id, disk.entries[entry_id]["name"]) for entry_id in ids)))
+        signature = (disk.id, tuple(disk.index_ids), tuple(sorted((entry_id, disk.entries[entry_id]["name"]) for entry_id in ids)))
         staged = self.drag_paths.get(signature)
         if staged and all(path.exists() for path in staged):
             self.start_native_drag(staged)
@@ -1455,12 +1666,12 @@ class DriveWindow(QMainWindow):
 
         def ready(paths):
             self.drag_paths[signature] = paths
-            if QApplication.mouseButtons() & LEFT:
+            if self.files.exporting and QApplication.mouseButtons() & LEFT:
                 self.start_native_drag(paths)
             else:
                 self.status.setText("Файлы готовы. Перетащи выделение в системный проводник.")
 
-        self.run(prepare(), ready, label="Подготовка файлов для перетаскивания")
+        self.enqueue(prepare(), ready, label="Подготовка файлов для перетаскивания")
 
     def start_native_drag(self, paths):
         mime = QMimeData()
@@ -1474,11 +1685,3 @@ class DriveWindow(QMainWindow):
         if hasattr(self, "preview_timer"):
             self.adapt_toolbar()
             self.schedule_previews()
-
-    def closeEvent(self, event):
-        if self.busy:
-            self.status.setText("Дождись завершения текущей операции.")
-            event.ignore()
-            return
-        self.stop_previews()
-        event.accept()

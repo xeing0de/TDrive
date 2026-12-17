@@ -22,9 +22,21 @@ class EventLoop:
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
 
     def close(self):
+        async def shutdown():
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await self.loop.shutdown_asyncgens()
+
+        try:
+            self.submit(shutdown()).result(timeout=8)
+        except TimeoutError:
+            pass
         self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join()
-        self.loop.close()
+        self.thread.join(timeout=2)
+        if not self.thread.is_alive():
+            self.loop.close()
 
 
 def main():
@@ -63,12 +75,25 @@ def main():
     finally:
         try:
             if window.storage is not None:
-                loop.submit(disconnect(window.storage)).result()
+                try:
+                    password = window.store.password if window.store else None
+                    loop.submit(disconnect(window.storage, window.vault, password)).result(timeout=8)
+                except TimeoutError:
+                    pass
         finally:
             loop.close()
             shutil.rmtree(temp, ignore_errors=True)
             lock.unlock()
 
 
-async def disconnect(storage):
-    await storage.client.disconnect()
+async def disconnect(storage, vault, password):
+    try:
+        if password and vault.path.exists() and storage.saved_credentials is not None:
+            current = storage.credentials()
+            if current.session and current != storage.saved_credentials:
+                await asyncio.to_thread(vault.save, current, password.decode())
+    finally:
+        try:
+            await asyncio.wait_for(storage.client.disconnect(), timeout=6)
+        except (TimeoutError, ConnectionError):
+            pass

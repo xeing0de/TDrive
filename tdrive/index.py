@@ -1,10 +1,12 @@
 """Authenticated index pages. Only the last message publishes a new revision."""
 import secrets
+from contextlib import aclosing
 
 import msgpack
 import zstandard
 
 from nacl.secret import Aead
+from nacl.exceptions import CryptoError
 
 from . import crypto
 from .transfer import cloud_request
@@ -41,7 +43,7 @@ def context(disk_id, revision, number):
     return f"tdrive:page:{disk_id}:{revision}:{number}".encode()
 
 
-async def write(transport, disk, index, limit, report):
+async def write(transport, disk, index, limit, report, *, deleting=False):
     capacity = min(8 * 1024 * 1024, limit - OVERHEAD)
     if capacity <= 0:
         raise ValueError("Лимит вложения слишком мал для индекса.")
@@ -61,7 +63,12 @@ async def write(transport, disk, index, limit, report):
                                     aad=context(disk.id, revision, number)))
         caption = PART
         if following is None:
-            info = {"name": index["name"], "revision": revision, "count": number}
+            info = {"name": index["name"], "revision": revision, "count": number,
+                    "base": max(disk.index_ids, default=0)}
+            if deleting:
+                info["deleting"] = True
+            if disk.recovered and disk.backup:
+                info["backup"] = max(disk.backup[1])
             caption = HEAD + crypto.encode(crypto.seal(disk.key, info, f"tdrive:head:{disk.id}".encode()))
         label = f"Сохранение индекса · часть {number}"
 
@@ -108,3 +115,38 @@ async def read(transport, disk, message, info, report):
             if message.raw_text != PART:
                 raise ValueError("Не найдена часть индекса.")
     return {"version": 2, "name": info["name"], "entries": entries}, ids
+
+
+async def current(transport, disk):
+    """Order competing commits by parent, then earliest server-assigned message ID.
+
+    Every new writer references the last accepted head, so siblings cannot
+    supersede the winner even when their uploader disconnects after sending.
+    """
+    winner = None
+    invalid = False
+    async with aclosing(transport.index_heads(disk.topic)) as messages:
+        async for message in messages:
+            if winner and message.id <= winner[1]["base"]:
+                break
+            try:
+                info = summary(disk.key, disk.id, message)
+            except (CryptoError, ValueError):
+                invalid = True
+                continue
+            # Older installations wrote a single head without a parent.
+            if "base" not in info:
+                if not winner:
+                    winner = (message, info)
+                break
+            if not 0 <= info["base"] < message.id:
+                raise ValueError("Некорректная версия индекса.")
+            if not winner or info["base"] >= winner[1]["base"]:
+                winner = (message, info)
+            if not info["base"]:
+                break
+    if not winner:
+        if invalid:
+            raise CryptoError()
+        raise FileNotFoundError("В теме отсутствует индекс диска.")
+    return (*winner, invalid)

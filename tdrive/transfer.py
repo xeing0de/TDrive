@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import asyncio
 import errno
 import math
@@ -6,6 +7,9 @@ import socket
 from time import monotonic
 
 from telethon import errors
+
+
+stop_context = ContextVar("stop_transfer", default=None)
 
 
 class TransferStopped(Exception):
@@ -49,6 +53,8 @@ def retry_delay(error, backoff):
 
 
 async def retry_telegram(operation, countdown, stopped=None, paused=None):
+    if stopped is None:
+        stopped = stop_context.get()
     backoff = 2
     while True:
         if stopped and stopped.is_set():

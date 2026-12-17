@@ -118,7 +118,23 @@ def stylesheet(dark, transparent):
     QWidget#footer {{ border-top: 1px solid {border}; }}
     QWidget#title {{ border-bottom: 1px solid {border}; }}
     QWidget#sidebar {{ background: {glass if transparent else panel}; }}
-    QSplitter::handle {{ background: {border}; width: 1px; }}
+    QSplitter::handle {{ background: {border}; width: 4px; }}
+    QSplitter::handle:hover {{ background: {accent}; }}
+    QWidget#transfers {{ background: {panel}; border-top: 1px solid {border}; }}
+    QTabBar::tab {{ background: transparent; padding: 5px 13px 5px 12px; color: {muted};
+        border-radius: 8px; margin-right: 4px; min-width: 80px; max-width: 206px; }}
+    QDialog#properties {{ background: {panel}; }}
+    QLabel#propertyName {{ font-size: 18px; font-weight: 600; }}
+    QLabel#propertyIcon {{ background: {field}; border-radius: 12px; }}
+    QLabel#propertyValue {{ font-weight: 500; }}
+    QWidget#propertyCard {{ background: {field}; border: 1px solid {border}; border-radius: 12px; }}
+    QTabBar::tab:hover {{ background: {hover}; color: {fg}; }}
+    QTabBar::tab:selected {{ background: {selected}; color: {fg}; }}
+    QHeaderView::section {{ background: {panel}; color: {fg}; border: 0;
+        border-right: 1px solid {border}; padding: 4px; }}
+    QHeaderView::section:hover {{ background: {hover}; }}
+    QWidget#transfers QListWidget::item {{ padding: 5px; border-radius: 5px; }}
+    QWidget#transfers QListWidget::item:selected {{ background: {selected}; }}
     QWidget#loginCard {{ background: {card}; border: 1px solid {border}; border-radius: 18px; }}
     QLabel#brand {{ font-size: 17px; font-weight: 700; }}
     QPushButton#home {{ text-align: left; font-size: 13px; padding: 7px 10px;

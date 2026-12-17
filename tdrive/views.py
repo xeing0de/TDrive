@@ -3,11 +3,11 @@ import re
 from datetime import datetime
 
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QStandardItemModel, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QListView, QMenu, QPushButton, QSizePolicy, QStyle,
-    QStyledItemDelegate, QTreeWidget, QVBoxLayout, QWidget,
+    QHeaderView, QHBoxLayout, QLabel, QListView, QMenu, QPushButton, QSizePolicy, QStyle,
+    QStyledItemDelegate, QTabBar, QToolButton, QTreeWidget, QVBoxLayout, QWidget,
 )
 
 ROLE = Qt.ItemDataRole.UserRole
@@ -85,6 +85,47 @@ def object_count(count):
 
 def natural_name(name):
     return [int(piece) if i % 2 else piece for i, piece in enumerate(re.split(r"([0-9]+)", name.casefold()))]
+
+
+class TabClose(QToolButton):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(32, 22)
+        self.setObjectName("tabClose")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Закрыть вкладку")
+        self.setAccessibleName("Закрыть вкладку")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = self.palette().text().color()
+        if self.underMouse() or self.isDown():
+            tint = QColor(color)
+            tint.setAlpha(50 if self.isDown() else 28)
+            painter.setBrush(tint)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRect(0, 0, 22, 22), 6, 6)
+        else:
+            color.setAlpha(185)
+        painter.setPen(QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(7, 7, 15, 15)
+        painter.drawLine(15, 7, 7, 15)
+
+
+class BrowserTabs(QTabBar):
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        button = TabClose(self)
+        self.setTabButton(index, self.ButtonPosition.RightSide, button)
+        button.clicked.connect(self.close_clicked)
+
+    def close_clicked(self):
+        for index in range(self.count()):
+            if self.tabButton(index, self.ButtonPosition.RightSide) is self.sender():
+                self.tabCloseRequested.emit(index)
+                return
 
 
 class PathBar(QWidget):
@@ -252,25 +293,48 @@ class EmptyView(QWidget):
         self.show()
 
 
-def columns(rect):
-    width = rect.width()
-    date_width = 155 if width >= 550 else 0
-    return width - date_width - 108, width - date_width, date_width
+class ListHeading(QHeaderView):
+    fields = ("name", "size", "mime", "mtime_ns")
 
+    def __init__(self, owner):
+        super().__init__(Qt.Orientation.Horizontal, owner)
+        self.owner = owner
+        self.setFixedHeight(32)
+        model = QStandardItemModel(0, 4, self)
+        model.setHorizontalHeaderLabels(["Имя", "Размер", "Тип", "Изменён"])
+        self.setModel(model)
+        self.setDefaultAlignment(LEFT)
+        self.setSectionsClickable(True)
+        self.setHighlightSections(False)
+        self.setSortIndicatorShown(True)
+        self.setMinimumSectionSize(78)
+        self.setSectionResizeMode(0, self.ResizeMode.Stretch)
+        for i, size in enumerate((0, 108, 108, 155)):
+            if i:
+                self.resizeSection(i, owner.preferences.value(f"column{i}", size, type=int))
+        self.sectionClicked.connect(self.sort)
+        self.sectionResized.connect(self.resize_column)
 
-class ListHeading(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setFixedHeight(30)
+    def resize_column(self, section, old, size):
+        if section and size:
+            self.owner.preferences.setValue(f"column{section}", size)
+        if hasattr(self.owner, "files"):
+            self.owner.files.viewport().update()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setPen(self.palette().mid().color())
-        x, date, width = columns(self.rect())
-        painter.drawText(QRect(56, 0, x-56, 30), LEFT, "Имя")
-        painter.drawText(QRect(x, 0, 108, 30), LEFT, "Размер")
-        if width:
-            painter.drawText(QRect(date, 0, width, 30), LEFT, "Изменён")
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setSectionHidden(2, self.width() < 630)
+        self.setSectionHidden(3, self.width() < 510)
+        self.setMaximumSectionSize(max(155, self.width() // 4))
+
+    def set_sort(self, field, descending):
+        if field in self.fields:
+            self.setSortIndicator(self.fields.index(field), Qt.SortOrder.DescendingOrder if descending
+                                  else Qt.SortOrder.AscendingOrder)
+
+    def sort(self, section):
+        field = self.fields[section]
+        self.owner.sort_files(field, field == self.owner.sort_field and not self.owner.descending)
 
 
 class FileDelegate(QStyledItemDelegate):
@@ -295,7 +359,7 @@ class FileDelegate(QStyledItemDelegate):
         palette = option.palette
         muted = palette.mid().color()
         accent = palette.link().color()
-        rect = option.rect.adjusted(4, 4, -4, -4) if grid else option.rect.adjusted(1, 1, -1, -1)
+        rect = option.rect.adjusted(6, 6, -6, -6) if grid else option.rect.adjusted(7, 1, -7, -1)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -338,13 +402,23 @@ class FileDelegate(QStyledItemDelegate):
             name_rect = QRect(rect.left()+6, rect.bottom()-44, rect.width()-12, 22)
             size_rect = name_rect.translated(0, 18)
         else:
-            x, date, width = columns(self.view.rect())
-            name_rect = QRect(56, rect.y(), x-72, rect.height())
-            size_rect = QRect(x, rect.y(), 108, rect.height())
-            if width and entry and entry["kind"] == "file" and entry.get("mtime_ns"):
-                stamp = datetime.fromtimestamp(entry["mtime_ns"] / 1e9)
+            header = window.headings
+
+            def cell(column):
+                return QRect(header.sectionViewportPosition(column) + 6, rect.y(),
+                             max(0, header.sectionSize(column) - 12), rect.height())
+
+            name_rect = cell(0).adjusted(50, 0, 0, 0)
+            size_rect = cell(1)
+            if entry:
                 painter.setPen(muted)
-                painter.drawText(QRect(date, rect.y(), width, rect.height()), LEFT, stamp.strftime("%d.%m.%Y   %H:%M"))
+                if not header.isSectionHidden(2):
+                    kind = "Папка" if entry["kind"] == "folder" else entry.get("mime", "")
+                    painter.drawText(cell(2), LEFT, option.fontMetrics.elidedText(
+                        kind, Qt.TextElideMode.ElideRight, cell(2).width()))
+                if not header.isSectionHidden(3) and entry.get("mtime_ns"):
+                    stamp = datetime.fromtimestamp(entry["mtime_ns"] / 1e9)
+                    painter.drawText(cell(3), LEFT, stamp.strftime("%d.%m.%Y   %H:%M"))
         label = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideMiddle, name_rect.width())
         painter.setPen(accent if create else palette.text().color())
         painter.drawText(name_rect, CENTER if grid else LEFT, label)

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from .containers import read_previews
 from .preview import create_preview
+from .operations import location
 from .views import file_size
 
 
@@ -36,8 +37,10 @@ class FileCard(QWidget):
     def display(self, name, size, mtime_ns, icon):
         self.name.setText(self.name.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 246))
         self.name.setToolTip(name)
-        date = datetime.fromtimestamp(mtime_ns / 1e9).strftime("%d.%m.%Y  %H:%M:%S")
-        self.details.setText(f"{file_size(size)}   ·   {date}")
+        details = [file_size(size) if size is not None else "Папка"]
+        if mtime_ns is not None:
+            details.append(datetime.fromtimestamp(mtime_ns / 1e9).strftime("%d.%m.%Y  %H:%M"))
+        self.details.setText("   ·   ".join(details))
         self.image.setPixmap(icon.pixmap(82, 82))
         self.image.setToolTip("")
 
@@ -51,10 +54,10 @@ class FileCard(QWidget):
 
 
 class ConflictDialog(QDialog):
-    def __init__(self, window, conflicts):
+    def __init__(self, window, conflicts, disk):
         super().__init__(window)
         self.owner = window
-        self.disk = window.disk
+        self.disk = disk
         self.conflicts = conflicts
         self.choices = []
         self.pending = {}
@@ -65,7 +68,7 @@ class ConflictDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Какой файл сохранить?", objectName="emptyTitle"))
+        top.addWidget(QLabel("Какой объект сохранить?", objectName="emptyTitle"))
         top.addStretch()
         self.counter = QLabel(objectName="muted")
         top.addWidget(self.counter)
@@ -75,13 +78,15 @@ class ConflictDialog(QDialog):
         layout.addWidget(self.location)
         cards = QHBoxLayout()
         cards.setSpacing(12)
-        self.remote = FileCard("На диске", "Оставить на диске")
-        self.local = FileCard("С компьютера", "Заменить на диске")
+        self.remote = FileCard("В папке назначения", "Оставить существующий")
+        self.local = FileCard("Источник", "Заменить")
         self.remote.button.clicked.connect(lambda: self.choose("keep"))
         self.local.button.clicked.connect(lambda: self.choose("replace"))
         cards.addWidget(self.remote)
         cards.addWidget(self.local)
         layout.addLayout(cards)
+        self.warning = QLabel("Замена папки затронет всё её содержимое.", wordWrap=True, objectName="muted")
+        layout.addWidget(self.warning)
         self.both = QPushButton(autoDefault=False)
         self.both.clicked.connect(lambda: self.choose("both"))
         layout.addWidget(self.both)
@@ -89,13 +94,16 @@ class ConflictDialog(QDialog):
         self.apply_all = QCheckBox()
         bottom.addWidget(self.apply_all)
         bottom.addStretch()
-        cancel = QPushButton("Отменить загрузку", autoDefault=False)
+        cancel = QPushButton("Отменить операцию", autoDefault=False)
         cancel.clicked.connect(self.reject)
         bottom.addWidget(cancel)
         layout.addLayout(bottom)
         self.timer = QTimer(self, interval=50)
         self.timer.timeout.connect(self.poll)
         self.finished.connect(self.stop_loading)
+        self.folder_ahead = [False] * (len(conflicts) + 1)
+        for i in reversed(range(len(conflicts))):
+            self.folder_ahead[i] = self.folder_ahead[i + 1] or conflicts[i].existing["kind"] == "folder"
         self.show_pair()
 
     def stop_loading(self):
@@ -113,38 +121,46 @@ class ConflictDialog(QDialog):
         self.counter.setText(f"{current + 1} из {total}")
         self.apply_all.setVisible(total - current > 1)
         self.apply_all.setText(f"Применить ко всем оставшимся ({total - current})")
-        parts = []
-        parent = item.parent
-        while parent is not None:
-            folder = self.disk.entries[parent]
-            parts.append(folder["name"])
-            parent = folder["parent"]
-        path = " / ".join([self.disk.index["name"], *reversed(parts)])
+        path = location(self.disk, conflict.parent)
         self.location.setText(self.location.fontMetrics().elidedText(path, Qt.TextElideMode.ElideMiddle, 558))
         self.location.setToolTip(path)
-        self.remote.display(entry["name"], entry["size"], entry["mtime_ns"], self.owner.entry_icon(entry))
-        self.local.display(item.path.name, item.size, item.mtime_ns,
-                           self.owner.entry_icon({"kind": "file", "name": item.path.name}))
-        self.local.name.setToolTip(str(item.path))
+        # Also show the warning before the user applies a decision to a batch.
+        self.warning.setVisible(self.folder_ahead[current])
+        self.remote.display(entry["name"], entry.get("size"), entry.get("mtime_ns"), self.owner.entry_icon(entry))
+        self.local.display(item.name, item.size, item.mtime_ns,
+                           self.owner.entry_icon({"kind": item.kind, "name": item.name}))
+        if item.path:
+            self.local.name.setToolTip(str(item.path))
+        elif item.disk:
+            self.local.name.setToolTip(location(item.disk, item.entry_id))
         name = self.both.fontMetrics().elidedText(conflict.copy_name, Qt.TextElideMode.ElideMiddle, 350)
         self.both.setText("Сохранить оба  ·  " + name.replace("&", "&&"))
         self.both.setToolTip(conflict.copy_name)
-        mime = mimetypes.guess_type(item.path.name)[0] or ""
-        if mime.startswith(("video/", "image/")):
-            self.pending[self.local] = self.owner.loop.submit(asyncio.to_thread(create_preview, item.path, mime))
-        page = entry.get("preview")
-        cached = self.owner.thumbnails.get(conflict.existing_id)
-        if cached:
-            self.remote.image.setPixmap(cached.pixmap(self.remote.image.size()))
-        elif page and page == self.cached_page:
-            self.remote.preview(self.cached_images.get(conflict.existing_id))
-        elif page:
-            self.pending[self.remote] = self.owner.loop.submit(self.load_page(page))
+        if item.disk:
+            self.load_preview(self.local, item.disk, item.entry_id)
+        elif item.kind == "file":
+            mime = mimetypes.guess_type(item.name)[0] or ""
+            if mime.startswith(("video/", "image/")):
+                self.pending[self.local] = self.owner.loop.submit(asyncio.to_thread(create_preview, item.path, mime))
+        self.load_preview(self.remote, self.disk, conflict.existing_id)
         if self.pending:
             self.timer.start()
 
-    async def load_page(self, page):
-        return {key: data async for key, data in read_previews(self.owner.store.transport, self.disk, page)}
+    def load_preview(self, card, disk, key):
+        cached = self.owner.thumbnails.get(key) if self.owner.disk is disk else None
+        page = disk.entries[key].get("preview")
+        if cached:
+            card.image.setPixmap(cached.pixmap(card.image.size()))
+        elif page:
+            self.pending[card] = self.owner.loop.submit(self.load_image(disk, page, key))
+
+    async def load_image(self, disk, page, key):
+        cache_key = disk.id, page
+        if cache_key != self.cached_page:
+            images = {k: data async for k, data in read_previews(self.owner.store.transport, disk, page)}
+            self.cached_page, self.cached_images = cache_key, images
+            return images.get(key)
+        return self.cached_images.get(key)
 
     def poll(self):
         for card, future in list(self.pending.items()):
@@ -153,11 +169,6 @@ class ConflictDialog(QDialog):
             del self.pending[card]
             try:
                 raw = future.result()
-                if card is self.remote:
-                    conflict = self.conflicts[len(self.choices)]
-                    self.cached_page = conflict.existing["preview"]
-                    self.cached_images = raw
-                    raw = raw.get(conflict.existing_id)
             except Exception:
                 # The user can still decide using the name, size and timestamps.
                 raw = None
